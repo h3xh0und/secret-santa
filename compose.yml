@@ -1,0 +1,17 @@
+# docker compose up -d --build   then put a TLS reverse proxy in front of 127.0.0.1:8080
+services:
+  santa:
+    build: .
+    image: secret-santa:latest
+    container_name: santa
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8080:8080"
+    volumes:
+      - ./data:/data            # groups.json (and an optional background.jpg); must be writable by uid 65532
+    # environment:
+    #   SANTA_HSTS: "1"         # only if your proxy does not send Strict-Transport-Security itself
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 64m

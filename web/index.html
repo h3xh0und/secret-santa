@@ -1,0 +1,129 @@
+<!doctype html>
+<html lang="nl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0b1d16">
+<meta name="robots" content="noindex, nofollow">
+<title>Secret Santa</title>
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/style.css">
+<script src="/app.js" defer></script>
+</head>
+<body>
+<div class="bg" aria-hidden="true"></div>
+<div class="snow" aria-hidden="true"></div>
+<ul class="lights" aria-hidden="true"></ul>
+<div class="sleigh" aria-hidden="true"><span class="deer">🦌</span><span class="deer">🦌</span><span class="deer">🦌</span><span class="rein"></span><span class="santa">🛷🎅</span></div>
+
+<main id="app">
+  <!-- home -->
+  <section id="home" class="screen" hidden>
+    <header class="hero">
+      <p class="kicker">🎄 Ho ho ho 🎄</p>
+      <h1>Secret Santa</h1>
+      <p class="tag">Keep the change, ya filthy animal.</p>
+    </header>
+    <div class="card">
+      <h2>Nieuwe groep</h2>
+      <form id="new-form" class="row">
+        <input id="new-name" maxlength="40" placeholder="bv. Familie Claus" autocomplete="off">
+        <button class="btn btn-red" type="submit">Maak 🎁</button>
+      </form>
+    </div>
+    <div class="card" id="mine-card" hidden>
+      <h2>Jouw groepen</h2>
+      <ul id="mine" class="list"></ul>
+    </div>
+  </section>
+
+  <!-- group editor -->
+  <section id="group" class="screen" hidden>
+    <header class="top">
+      <a href="/" class="back">‹ Groepen</a>
+      <input id="g-name" class="title-input" maxlength="40" aria-label="Naam van de groep" autocomplete="off">
+    </header>
+
+    <div class="card drawn-banner" id="drawn" hidden>
+      <p class="big">🎅 De namen zijn getrokken!</p>
+      <p id="drawn-info" class="muted"></p>
+      <button class="btn btn-gold btn-xl" id="continue">Geef de telefoon door 📱</button>
+      <button class="btn btn-ghost" id="redo">Aanpassen of opnieuw trekken</button>
+    </div>
+
+    <div id="editor">
+      <div class="card">
+        <h2>Wie doet mee? <span class="count" id="count"></span></h2>
+        <form id="add-form" class="row">
+          <input id="add-name" maxlength="40" placeholder="Naam" autocomplete="off" enterkeyhint="done">
+          <button class="btn btn-green" type="submit">+</button>
+        </form>
+        <ul id="people" class="chips"></ul>
+      </div>
+
+      <div class="card">
+        <h2>Wie niet voor wie? 💑</h2>
+        <p class="muted">Koppels of broers en zussen die elkaar niet mogen trekken. Werkt in beide richtingen.</p>
+        <div class="row">
+          <select id="ex-a" aria-label="Persoon 1"></select>
+          <span class="heart">❤</span>
+          <select id="ex-b" aria-label="Persoon 2"></select>
+          <button class="btn btn-green" id="ex-add" type="button">+</button>
+        </div>
+        <ul id="excl" class="list"></ul>
+      </div>
+
+      <p class="error" id="error" role="alert" hidden></p>
+      <button class="btn btn-red btn-xl" id="draw">🎲 Trek de namen!</button>
+      <div class="footer-actions">
+        <button class="btn btn-ghost" id="share">🔗 Kopieer link</button>
+        <button class="btn btn-ghost" id="delete">🗑 Verwijder groep</button>
+      </div>
+    </div>
+  </section>
+
+  <!-- pass the phone -->
+  <section id="pass" class="screen stage" hidden>
+    <div class="handover" id="handover">
+      <p class="kicker">Geef de telefoon aan</p>
+      <p class="who" id="who"></p>
+      <div class="gift" aria-hidden="true">🎁</div>
+      <button class="btn btn-red btn-xl pulse" id="reveal">Ho ho ho, but for whom? 🎅</button>
+      <p class="progress" id="progress"></p>
+      <button class="link" id="other">Niet aanwezig? Iemand anders</button>
+      <ul class="list pick" id="pick" hidden></ul>
+      <button class="link" id="stop">Stoppen</button>
+    </div>
+
+    <div class="result" id="result" hidden>
+      <p class="kicker" id="res-giver"></p>
+      <p class="for">jij bent Secret Santa voor</p>
+      <p class="receiver" id="res-receiver"></p>
+      <p class="hush">🤫 Niet verklappen!</p>
+      <button class="btn btn-green btn-xl" id="next">Next Santa ➜</button>
+    </div>
+
+    <div class="finale" id="finale" hidden>
+      <div class="tree" aria-hidden="true">🎄</div>
+      <h2>Iedereen is Santa!</h2>
+      <p class="tag">Merry Christmas, ya filthy animal.</p>
+      <button class="btn btn-gold btn-xl" id="done">Klaar 🎉</button>
+      <button class="link" id="again">Vergeten voor wie? Toon opnieuw</button>
+      <ul class="list pick" id="again-pick" hidden></ul>
+    </div>
+  </section>
+
+  <div class="confirm" id="confirm" hidden>
+    <div class="card">
+      <p class="big" id="confirm-text"></p>
+      <div class="row">
+        <button class="btn btn-ghost" id="confirm-no">Nee</button>
+        <button class="btn btn-red" id="confirm-yes">Ja</button>
+      </div>
+    </div>
+  </div>
+  <div class="toast" id="toast" hidden></div>
+</main>
+<div class="confetti" aria-hidden="true"></div>
+</body>
+</html>

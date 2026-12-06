@@ -1,0 +1,475 @@
+// Secret Santa (https://github.com/h3xh0und/secret-santa): groups of names, exclusions (couples), a draw, and a pass-the-phone reveal.
+// No accounts: a group is reachable only through its random 128-bit id. State is one JSON file.
+package main
+
+import (
+	"crypto/rand"
+	"embed"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io/fs"
+	"log"
+	"math/big"
+	"net/http"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"sync"
+	"time"
+	"unicode/utf8"
+)
+
+//go:embed web
+var webFS embed.FS
+
+const (
+	maxGroups     = 1000
+	maxPeople     = 60
+	maxNameLen    = 40
+	maxBody       = 64 << 10
+	groupLifetime = 180 * 24 * time.Hour // since the last change
+	createPerHour = 60
+)
+
+type Group struct {
+	ID         string            `json:"id"`
+	Name       string            `json:"name"`
+	People     []string          `json:"people"`
+	Exclusions [][2]string       `json:"exclusions"`
+	Draw       map[string]string `json:"draw,omitempty"`  // giver -> receiver
+	Order      []string          `json:"order,omitempty"` // order in which the phone goes round
+	Revealed   map[string]bool   `json:"revealed,omitempty"`
+	Created    time.Time         `json:"created"`
+	Updated    time.Time         `json:"updated"`
+	DrawnAt    *time.Time        `json:"drawn_at,omitempty"`
+}
+
+// public view: never the draw itself
+type groupView struct {
+	ID         string      `json:"id"`
+	Name       string      `json:"name"`
+	People     []string    `json:"people"`
+	Exclusions [][2]string `json:"exclusions"`
+	Drawn      bool        `json:"drawn"`
+	Order      []string    `json:"order"`
+	Revealed   []string    `json:"revealed"`
+	DrawnAt    *time.Time  `json:"drawn_at,omitempty"`
+}
+
+func (g *Group) view() groupView {
+	v := groupView{ID: g.ID, Name: g.Name, People: g.People, Exclusions: g.Exclusions, Drawn: g.Draw != nil,
+		Order: g.Order, Revealed: []string{}, DrawnAt: g.DrawnAt}
+	if v.People == nil {
+		v.People = []string{}
+	}
+	if v.Exclusions == nil {
+		v.Exclusions = [][2]string{}
+	}
+	if v.Order == nil {
+		v.Order = []string{}
+	}
+	for _, p := range g.Order {
+		if g.Revealed[p] {
+			v.Revealed = append(v.Revealed, p)
+		}
+	}
+	return v
+}
+
+type store struct {
+	mu      sync.Mutex
+	path    string
+	groups  map[string]*Group
+	created []time.Time // creation times in the last hour, for the rate limit
+}
+
+func loadStore(path string) (*store, error) {
+	s := &store{path: path, groups: map[string]*Group{}}
+	b, err := os.ReadFile(path)
+	if errors.Is(err, fs.ErrNotExist) {
+		return s, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if err := json.Unmarshal(b, &s.groups); err != nil {
+		return nil, fmt.Errorf("%s: %w", path, err)
+	}
+	return s, nil
+}
+
+// save writes atomically; callers hold s.mu
+func (s *store) save() error {
+	now := time.Now()
+	for id, g := range s.groups {
+		if now.Sub(g.Updated) > groupLifetime {
+			delete(s.groups, id)
+		}
+	}
+	b, err := json.Marshal(s.groups)
+	if err != nil {
+		return err
+	}
+	tmp := s.path + ".tmp"
+	if err := os.WriteFile(tmp, b, 0o600); err != nil {
+		return err
+	}
+	return os.Rename(tmp, s.path)
+}
+
+func newID() string {
+	b := make([]byte, 16)
+	if _, err := rand.Read(b); err != nil {
+		panic(err)
+	}
+	return base64.RawURLEncoding.EncodeToString(b)
+}
+
+func randInt(n int) int {
+	v, err := rand.Int(rand.Reader, big.NewInt(int64(n)))
+	if err != nil {
+		panic(err)
+	}
+	return int(v.Int64())
+}
+
+func shuffle(xs []string) {
+	for i := len(xs) - 1; i > 0; i-- {
+		j := randInt(i + 1)
+		xs[i], xs[j] = xs[j], xs[i]
+	}
+}
+
+// draw assigns every giver a receiver: nobody draws themselves or someone they are excluded with.
+// It first tries without mutual pairs (A->B and B->A), then allows them if that is impossible.
+func draw(people []string, excl [][2]string) (map[string]string, error) {
+	if len(people) < 2 {
+		return nil, errors.New("Minstens twee namen nodig")
+	}
+	banned := map[[2]string]bool{}
+	for _, e := range excl {
+		banned[[2]string{e[0], e[1]}] = true
+		banned[[2]string{e[1], e[0]}] = true
+	}
+	for _, noMutual := range []bool{true, false} {
+		if noMutual && len(people) < 3 {
+			continue
+		}
+		givers := append([]string(nil), people...)
+		shuffle(givers)
+		res := map[string]string{}
+		taken := map[string]bool{}
+		steps := 0
+		var try func(i int) bool
+		try = func(i int) bool {
+			if i == len(givers) {
+				return true
+			}
+			if steps++; steps > 200000 {
+				return false
+			}
+			g := givers[i]
+			cands := append([]string(nil), people...)
+			shuffle(cands)
+			for _, r := range cands {
+				if r == g || taken[r] || banned[[2]string{g, r}] || (noMutual && res[r] == g) {
+					continue
+				}
+				res[g], taken[r] = r, true
+				if try(i + 1) {
+					return true
+				}
+				delete(res, g)
+				delete(taken, r)
+			}
+			return false
+		}
+		if try(0) {
+			return res, nil
+		}
+	}
+	return nil, errors.New("Onmogelijk: met deze uitsluitingen kan niet iedereen iemand trekken")
+}
+
+var spaces = regexp.MustCompile(`\s+`)
+
+func cleanName(s string) string {
+	s = strings.TrimSpace(spaces.ReplaceAllString(s, " "))
+	if utf8.RuneCountInString(s) > maxNameLen {
+		s = string([]rune(s)[:maxNameLen])
+	}
+	return s
+}
+
+type editReq struct {
+	Name       string      `json:"name"`
+	People     []string    `json:"people"`
+	Exclusions [][2]string `json:"exclusions"`
+}
+
+func (r *editReq) validate() error {
+	r.Name = cleanName(r.Name)
+	if r.Name == "" {
+		r.Name = "Secret Santa"
+	}
+	if len(r.People) > maxPeople {
+		return fmt.Errorf("Maximum %d namen", maxPeople)
+	}
+	seen := map[string]bool{}
+	var people []string
+	for _, p := range r.People {
+		p = cleanName(p)
+		if p == "" {
+			continue
+		}
+		if seen[strings.ToLower(p)] {
+			return fmt.Errorf("%q staat er twee keer in", p)
+		}
+		seen[strings.ToLower(p)] = true
+		people = append(people, p)
+	}
+	r.People = people
+	in := map[string]bool{}
+	for _, p := range people {
+		in[p] = true
+	}
+	var excl [][2]string
+	pairs := map[[2]string]bool{}
+	for _, e := range r.Exclusions {
+		a, b := cleanName(e[0]), cleanName(e[1])
+		if a == b || !in[a] || !in[b] {
+			continue
+		}
+		if a > b {
+			a, b = b, a
+		}
+		if !pairs[[2]string{a, b}] {
+			pairs[[2]string{a, b}] = true
+			excl = append(excl, [2]string{a, b})
+		}
+	}
+	r.Exclusions = excl
+	return nil
+}
+
+type server struct{ st *store }
+
+func writeJSON(w http.ResponseWriter, code int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func fail(w http.ResponseWriter, code int, msg string) {
+	writeJSON(w, code, map[string]string{"error": msg})
+}
+
+func decode(w http.ResponseWriter, r *http.Request, v any) bool {
+	r.Body = http.MaxBytesReader(w, r.Body, maxBody)
+	if err := json.NewDecoder(r.Body).Decode(v); err != nil {
+		fail(w, http.StatusBadRequest, "Ongeldige aanvraag")
+		return false
+	}
+	return true
+}
+
+// sameOrigin blocks cross-site writes (the API has no cookies, but keep others from scripting it)
+func sameOrigin(r *http.Request) bool {
+	o := r.Header.Get("Origin")
+	if o == "" {
+		return r.Header.Get("Sec-Fetch-Site") != "cross-site"
+	}
+	return strings.TrimPrefix(strings.TrimPrefix(o, "https://"), "http://") == r.Host
+}
+
+func (s *server) create(w http.ResponseWriter, r *http.Request) {
+	var req editReq
+	if !decode(w, r, &req) {
+		return
+	}
+	if err := req.validate(); err != nil {
+		fail(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	s.st.mu.Lock()
+	defer s.st.mu.Unlock()
+	now := time.Now()
+	recent := s.st.created[:0]
+	for _, t := range s.st.created {
+		if now.Sub(t) < time.Hour {
+			recent = append(recent, t)
+		}
+	}
+	s.st.created = recent
+	if len(recent) >= createPerHour || len(s.st.groups) >= maxGroups {
+		fail(w, http.StatusTooManyRequests, "Even te druk bij de elfjes, probeer later opnieuw")
+		return
+	}
+	g := &Group{ID: newID(), Name: req.Name, People: req.People, Exclusions: req.Exclusions, Created: now, Updated: now}
+	s.st.groups[g.ID] = g
+	s.st.created = append(s.st.created, now)
+	if err := s.st.save(); err != nil {
+		log.Print(err)
+		fail(w, http.StatusInternalServerError, "Opslaan mislukt")
+		return
+	}
+	writeJSON(w, http.StatusCreated, g.view())
+}
+
+func (s *server) group(w http.ResponseWriter, r *http.Request) {
+	s.st.mu.Lock()
+	defer s.st.mu.Unlock()
+	g := s.st.groups[r.PathValue("id")]
+	if g == nil {
+		fail(w, http.StatusNotFound, "Deze groep bestaat niet (meer)")
+		return
+	}
+	action := r.PathValue("action")
+	switch {
+	case r.Method == http.MethodGet && action == "":
+		writeJSON(w, http.StatusOK, g.view())
+		return
+	case r.Method == http.MethodPut && action == "":
+		var req editReq
+		if !decode(w, r, &req) {
+			return
+		}
+		if err := req.validate(); err != nil {
+			fail(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		g.Name, g.People, g.Exclusions = req.Name, req.People, req.Exclusions
+		g.Draw, g.Order, g.Revealed, g.DrawnAt = nil, nil, nil, nil // a changed list needs a new draw
+	case r.Method == http.MethodPost && action == "draw":
+		d, err := draw(g.People, g.Exclusions)
+		if err != nil {
+			fail(w, http.StatusConflict, err.Error())
+			return
+		}
+		now := time.Now()
+		g.Draw, g.Order, g.Revealed, g.DrawnAt = d, append([]string(nil), g.People...), map[string]bool{}, &now
+	case r.Method == http.MethodPost && action == "reveal":
+		var req struct {
+			Giver string `json:"giver"`
+		}
+		if !decode(w, r, &req) {
+			return
+		}
+		recv, ok := g.Draw[req.Giver]
+		if !ok {
+			fail(w, http.StatusNotFound, "Onbekende Santa")
+			return
+		}
+		g.Revealed[req.Giver] = true
+		g.Updated = time.Now()
+		if err := s.st.save(); err != nil {
+			log.Print(err)
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"giver": req.Giver, "receiver": recv, "group": g.view()})
+		return
+	case r.Method == http.MethodPost && action == "reset":
+		g.Draw, g.Order, g.Revealed, g.DrawnAt = nil, nil, nil, nil
+	case r.Method == http.MethodDelete && action == "":
+		delete(s.st.groups, g.ID)
+		if err := s.st.save(); err != nil {
+			log.Print(err)
+		}
+		w.WriteHeader(http.StatusNoContent)
+		return
+	default:
+		fail(w, http.StatusMethodNotAllowed, "Niet toegestaan")
+		return
+	}
+	g.Updated = time.Now()
+	if err := s.st.save(); err != nil {
+		log.Print(err)
+		fail(w, http.StatusInternalServerError, "Opslaan mislukt")
+		return
+	}
+	writeJSON(w, http.StatusOK, g.view())
+}
+
+func secure(next http.Handler, hsts bool) http.Handler {
+	csp := "default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; font-src 'self'; " +
+		"connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'; object-src 'none'"
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		h := w.Header()
+		h.Set("Content-Security-Policy", csp)
+		h.Set("X-Content-Type-Options", "nosniff")
+		h.Set("Referrer-Policy", "no-referrer")
+		h.Set("Permissions-Policy", "camera=(), microphone=(), geolocation=(), payment=()")
+		h.Set("Cross-Origin-Opener-Policy", "same-origin")
+		h.Set("Cross-Origin-Resource-Policy", "same-origin")
+		h.Set("X-Robots-Tag", "noindex, nofollow")
+		if hsts {
+			h.Set("Strict-Transport-Security", "max-age=63072000")
+		}
+		if r.Method != http.MethodGet && r.Method != http.MethodHead && !sameOrigin(r) {
+			fail(w, http.StatusForbidden, "Andere site")
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func main() {
+	addr := flag.String("addr", ":8080", "listen address")
+	data := flag.String("data", "/data", "data directory")
+	hsts := flag.Bool("hsts", os.Getenv("SANTA_HSTS") == "1", "send Strict-Transport-Security (when no proxy adds it)")
+	health := flag.Bool("healthcheck", false, "probe the local server and exit")
+	flag.Parse()
+	if *health {
+		c := http.Client{Timeout: 3 * time.Second}
+		resp, err := c.Get("http://127.0.0.1" + *addr + "/healthz")
+		if err != nil || resp.StatusCode != http.StatusOK {
+			os.Exit(1)
+		}
+		os.Exit(0)
+	}
+	st, err := loadStore(filepath.Join(*data, "groups.json"))
+	if err != nil {
+		log.Fatal(err)
+	}
+	s := &server{st: st}
+	web, _ := fs.Sub(webFS, "web")
+	files := http.FileServer(http.FS(web))
+	mux := http.NewServeMux()
+	// optional own background picture, e.g. a still of your favourite Christmas film
+	bgPath := filepath.Join(*data, "background.jpg")
+	mux.HandleFunc("GET /background.jpg", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "public, max-age=86400")
+		http.ServeFile(w, r, bgPath)
+	})
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { w.Write([]byte("ok")) })
+	mux.HandleFunc("POST /api/groups", s.create)
+	mux.HandleFunc("/api/groups/{id}", s.group)
+	mux.HandleFunc("/api/groups/{id}/{action}", s.group)
+	mux.HandleFunc("/api/", func(w http.ResponseWriter, r *http.Request) { fail(w, http.StatusNotFound, "Niet gevonden") })
+	// /g/<id> is the app itself; the id is read by the page
+	mux.HandleFunc("GET /g/{id}", func(w http.ResponseWriter, r *http.Request) {
+		r2 := r.Clone(r.Context())
+		r2.URL.Path = "/"
+		files.ServeHTTP(w, r2)
+	})
+	mux.Handle("/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			fail(w, http.StatusMethodNotAllowed, "Niet toegestaan")
+			return
+		}
+		if strings.HasSuffix(r.URL.Path, ".ttf") {
+			w.Header().Set("Cache-Control", "public, max-age=604800")
+		} else {
+			w.Header().Set("Cache-Control", "no-cache")
+		}
+		files.ServeHTTP(w, r)
+	}))
+	srv := &http.Server{Addr: *addr, Handler: secure(mux, *hsts), ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout: 30 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 120 * time.Second}
+	log.Printf("santa listening on %s, %d groups", *addr, len(st.groups))
+	log.Fatal(srv.ListenAndServe())
+}
