@@ -43,9 +43,12 @@ type Group struct {
 	Draw       map[string]string `json:"draw,omitempty"`  // giver -> receiver
 	Order      []string          `json:"order,omitempty"` // order in which the phone goes round
 	Revealed   map[string]bool   `json:"revealed,omitempty"`
-	Created    time.Time         `json:"created"`
-	Updated    time.Time         `json:"updated"`
-	DrawnAt    *time.Time        `json:"drawn_at,omitempty"`
+	// personal links: random token -> giver; only the giver's own link reveals their receiver
+	Links   map[string]string    `json:"links,omitempty"`
+	Opened  map[string]time.Time `json:"opened,omitempty"` // giver -> first time their link was revealed
+	Created time.Time            `json:"created"`
+	Updated time.Time            `json:"updated"`
+	DrawnAt *time.Time           `json:"drawn_at,omitempty"`
 }
 
 // public view: never the draw itself
@@ -193,6 +196,21 @@ func draw(people []string, excl [][2]string) (map[string]string, error) {
 		}
 	}
 	return nil, errors.New("Onmogelijk: met deze uitsluitingen kan niet iedereen iemand trekken")
+}
+
+// ensureLinks gives every giver of a drawn group a personal link token (once per draw)
+func (g *Group) ensureLinks() {
+	if g.Draw == nil || len(g.Links) == len(g.Draw) {
+		return
+	}
+	g.Links, g.Opened = map[string]string{}, map[string]time.Time{}
+	for _, p := range g.Order {
+		g.Links[newID()] = p
+	}
+}
+
+func (g *Group) clearDraw() {
+	g.Draw, g.Order, g.Revealed, g.DrawnAt, g.Links, g.Opened = nil, nil, nil, nil, nil, nil
 }
 
 var spaces = regexp.MustCompile(`\s+`)
@@ -344,7 +362,7 @@ func (s *server) group(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		g.Name, g.People, g.Exclusions = req.Name, req.People, req.Exclusions
-		g.Draw, g.Order, g.Revealed, g.DrawnAt = nil, nil, nil, nil // a changed list needs a new draw
+		g.clearDraw() // a changed list needs a new draw
 	case r.Method == http.MethodPost && action == "draw":
 		d, err := draw(g.People, g.Exclusions)
 		if err != nil {
@@ -353,6 +371,8 @@ func (s *server) group(w http.ResponseWriter, r *http.Request) {
 		}
 		now := time.Now()
 		g.Draw, g.Order, g.Revealed, g.DrawnAt = d, append([]string(nil), g.People...), map[string]bool{}, &now
+		g.Links, g.Opened = nil, nil
+		g.ensureLinks()
 	case r.Method == http.MethodPost && action == "reveal":
 		var req struct {
 			Giver string `json:"giver"`
@@ -372,8 +392,40 @@ func (s *server) group(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"giver": req.Giver, "receiver": recv, "group": g.view()})
 		return
+	case r.Method == http.MethodGet && action == "links":
+		// for the organiser: one link per name and whether it was opened, never who drew whom
+		if g.Draw == nil {
+			fail(w, http.StatusConflict, "Nog niet getrokken")
+			return
+		}
+		if len(g.Links) != len(g.Draw) {
+			g.ensureLinks()
+			g.Updated = time.Now()
+			if err := s.st.save(); err != nil {
+				log.Print(err)
+			}
+		}
+		type link struct {
+			Name   string     `json:"name"`
+			Token  string     `json:"token"`
+			Opened *time.Time `json:"opened,omitempty"`
+		}
+		byName := map[string]string{}
+		for tok, p := range g.Links {
+			byName[p] = tok
+		}
+		out := []link{}
+		for _, p := range g.Order {
+			l := link{Name: p, Token: byName[p]}
+			if t, ok := g.Opened[p]; ok {
+				l.Opened = &t
+			}
+			out = append(out, l)
+		}
+		writeJSON(w, http.StatusOK, out)
+		return
 	case r.Method == http.MethodPost && action == "reset":
-		g.Draw, g.Order, g.Revealed, g.DrawnAt = nil, nil, nil, nil
+		g.clearDraw()
 	case r.Method == http.MethodDelete && action == "":
 		delete(s.st.groups, g.ID)
 		if err := s.st.save(); err != nil {
@@ -392,6 +444,38 @@ func (s *server) group(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, g.view())
+}
+
+// linkReveal shows one giver their receiver. It is a POST on purpose: link previews (WhatsApp and the like)
+// only GET the page, which never contains a name, so a preview cannot spoil it or mark the link as opened.
+func (s *server) linkReveal(w http.ResponseWriter, r *http.Request) {
+	tok := r.PathValue("token")
+	s.st.mu.Lock()
+	defer s.st.mu.Unlock()
+	for _, g := range s.st.groups {
+		giver, ok := g.Links[tok]
+		if !ok {
+			continue
+		}
+		recv, ok := g.Draw[giver]
+		if !ok {
+			break
+		}
+		resp := map[string]any{"group": g.Name, "giver": giver, "receiver": recv}
+		if t, seen := g.Opened[giver]; seen {
+			resp["opened_before"] = t
+		} else {
+			g.Opened[giver] = time.Now()
+			g.Revealed[giver] = true
+			g.Updated = time.Now()
+			if err := s.st.save(); err != nil {
+				log.Print(err)
+			}
+		}
+		writeJSON(w, http.StatusOK, resp)
+		return
+	}
+	fail(w, http.StatusNotFound, "Deze link werkt niet (meer). Vraag de organisator om een nieuwe.")
 }
 
 func secure(next http.Handler, hsts bool) http.Handler {
@@ -449,9 +533,19 @@ func main() {
 	mux.HandleFunc("POST /api/groups", s.create)
 	mux.HandleFunc("/api/groups/{id}", s.group)
 	mux.HandleFunc("/api/groups/{id}/{action}", s.group)
+	mux.HandleFunc("POST /api/links/{token}/reveal", s.linkReveal)
 	mux.HandleFunc("/api/", func(w http.ResponseWriter, r *http.Request) { fail(w, http.StatusNotFound, "Niet gevonden") })
 	// /g/<id> is the app itself; the id is read by the page
-	mux.HandleFunc("GET /g/{id}", func(w http.ResponseWriter, r *http.Request) {
+	app := func(w http.ResponseWriter, r *http.Request) {
+		r2 := r.Clone(r.Context())
+		r2.URL.Path = "/"
+		files.ServeHTTP(w, r2)
+	}
+	mux.HandleFunc("GET /g/{id}", app)
+	mux.HandleFunc("GET /g/{id}/links", app)
+	// /r/<token> is a personal link: always the same page without any name; the reveal is a POST from the page
+	mux.HandleFunc("GET /r/{token}", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
 		r2 := r.Clone(r.Context())
 		r2.URL.Path = "/"
 		files.ServeHTTP(w, r2)

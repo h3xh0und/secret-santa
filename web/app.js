@@ -199,6 +199,7 @@ $("draw").addEventListener("click", async () => {
   } catch (err) { setError(err.message); }
 });
 $("continue").addEventListener("click", startPass);
+$("links-btn").addEventListener("click", () => go("/g/" + group.id + "/links"));
 $("redo").addEventListener("click", async () => {
   if (group.revealed.length && !(await confirmBox("De trekking wissen? Wie zijn naam al zag, moet opnieuw kijken."))) return;
   try { group = await api("POST", "/" + group.id + "/reset"); } catch (err) { toast(err.message); }
@@ -286,10 +287,68 @@ $("again").addEventListener("click", () =>
 $("stop").addEventListener("click", () => go("/g/" + group.id));
 $("done").addEventListener("click", () => go("/g/" + group.id));
 
+/* ---------- personal links (organiser) ---------- */
+const fmtTime = (t) => new Date(t).toLocaleString("nl-BE", { weekday: "short", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
+
+async function openLinks(id) {
+  try {
+    if (!group || group.id !== id) group = await api("GET", "/" + id);
+    const links = await api("GET", "/" + id + "/links");
+    remember(group);
+    document.title = group.name + " · links";
+    show("links");
+    $("link-list").replaceChildren(...links.map((l) => {
+      const url = location.origin + "/r/" + l.token;
+      const status = el("span", { className: "meta", textContent: l.opened ? "✓ geopend " + fmtTime(l.opened) : "nog niet geopend" });
+      const btn = el("button", { className: "btn btn-gold", type: "button", textContent: navigator.share ? "Deel 📤" : "Kopieer 📋" });
+      btn.onclick = async () => {
+        const text = `Hoi ${l.name}! 🎅 Hier is jouw persoonlijke Secret Santa link voor "${group.name}". Alleen voor jou, niet doorsturen:`;
+        try {
+          if (navigator.share) await navigator.share({ text, url });
+          else { await navigator.clipboard.writeText(text + " " + url); toast("Gekopieerd voor " + l.name + " 🎄"); }
+        } catch { /* cancelled */ }
+      };
+      return el("li", {}, el("div", {}, el("strong", { textContent: l.name }), el("br"), status), btn);
+    }));
+  } catch (err) {
+    toast(err.message);
+    go("/g/" + id);
+  }
+}
+$("links-back").addEventListener("click", () => go("/g/" + group.id));
+
+/* ---------- personal link (participant) ---------- */
+// The page itself holds no name; the reveal is a POST, so link previews cannot spoil it.
+function openMyLink(token) {
+  document.title = "Secret Santa";
+  show("mylink");
+  $("ml-ask").hidden = false;
+  $("ml-result").hidden = true;
+  $("ml-reveal").onclick = async () => {
+    try {
+      const res = await fetch("/api/links/" + token + "/reveal", { method: "POST" });
+      const r = await res.json().catch(() => ({}));
+      if (!res.ok) throw new Error(r.error || "Er ging iets mis");
+      $("ml-giver").textContent = "🎅 " + r.giver;
+      $("ml-receiver").textContent = r.receiver;
+      $("ml-warn").hidden = !r.opened_before;
+      $("ml-warn").textContent = r.opened_before
+        ? `Let op: deze link werd al geopend op ${fmtTime(r.opened_before)}. Was jij dat niet? Laat het de organisator weten.` : "";
+      $("ml-ask").hidden = true;
+      $("ml-result").hidden = false;
+      confetti();
+    } catch (err) { toast(err.message); }
+  };
+  $("ml-hide").onclick = () => { $("ml-receiver").textContent = ""; openMyLink(token); };
+}
+
 /* ---------- routing ---------- */
 function route() {
-  const m = location.pathname.match(/^\/g\/([A-Za-z0-9_-]{10,40})$/);
-  if (m) openGroup(m[1]);
+  const path = location.pathname;
+  let m;
+  if ((m = path.match(/^\/r\/([A-Za-z0-9_-]{10,40})$/))) openMyLink(m[1]);
+  else if ((m = path.match(/^\/g\/([A-Za-z0-9_-]{10,40})\/links$/))) openLinks(m[1]);
+  else if ((m = path.match(/^\/g\/([A-Za-z0-9_-]{10,40})$/))) openGroup(m[1]);
   else renderHome();
 }
 function go(path) {

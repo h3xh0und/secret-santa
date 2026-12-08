@@ -16,6 +16,19 @@ Blinking Christmas lights, falling snow, Santa flying by, and the draw itself wi
 
 Nobody, not even the organiser, ever sees the full list in the app.
 
+### Not together? Personal links
+
+After the draw, **🔗 Persoonlijke links** gives one link per name (`/r/<random 128-bit token>`). Send everyone
+their own link, for example on WhatsApp. The link shows only who that person drew.
+
+- The page behind a link is always the same and holds no name, not even in its title or preview tags. The match
+  is only fetched when the person taps the button (a POST). Link previews only GET the page and run no
+  JavaScript, so a WhatsApp preview never shows a name and does not count as opening the link.
+- The first time a link is opened is recorded. Opening it again still works, but warns that it was opened
+  before and when, so a forwarded or peeked link shows up. The organiser sees per name whether the link was
+  opened, never who drew whom.
+- A new draw or a changed list makes all old links stop working.
+
 The interface is in Dutch; the buttons are in kitschy English.
 
 ## How it works

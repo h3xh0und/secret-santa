@@ -5,6 +5,10 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#0b1d16">
 <meta name="robots" content="noindex, nofollow">
+<!-- link previews (WhatsApp, ...) only ever see this generic text, never a name -->
+<meta property="og:title" content="Secret Santa 🎅">
+<meta property="og:description" content="Er wacht een geheimpje op je. Niet verklappen!">
+<meta name="description" content="Er wacht een geheimpje op je. Niet verklappen!">
 <title>Secret Santa</title>
 <link rel="icon" href="/favicon.svg" type="image/svg+xml">
 <link rel="stylesheet" href="/style.css">
@@ -48,6 +52,7 @@
       <p class="big">🎅 De namen zijn getrokken!</p>
       <p id="drawn-info" class="muted"></p>
       <button class="btn btn-gold btn-xl" id="continue">Geef de telefoon door 📱</button>
+      <button class="btn btn-green btn-xl" id="links-btn">🔗 Persoonlijke links</button>
       <button class="btn btn-ghost" id="redo">Aanpassen of opnieuw trekken</button>
     </div>
 
@@ -110,6 +115,37 @@
       <button class="btn btn-gold btn-xl" id="done">Klaar 🎉</button>
       <button class="link" id="again">Vergeten voor wie? Toon opnieuw</button>
       <ul class="list pick" id="again-pick" hidden></ul>
+    </div>
+  </section>
+
+  <!-- organiser: one personal link per name -->
+  <section id="links" class="screen" hidden>
+    <header class="top">
+      <button class="back link" id="links-back" type="button">‹ Terug</button>
+      <h2>Persoonlijke links 🔗</h2>
+    </header>
+    <div class="card">
+      <p class="muted">Stuur iedereen zijn eigen link, bv. via WhatsApp. Wie de link opent, ziet alleen wie hij zelf heeft. De preview in WhatsApp toont geen namen. Een link die al eens geopend werd, waarschuwt daar ook voor.</p>
+      <ul id="link-list" class="list links"></ul>
+    </div>
+  </section>
+
+  <!-- participant: own link -->
+  <section id="mylink" class="screen stage" hidden>
+    <div class="handover" id="ml-ask">
+      <p class="kicker">🎄 Ho ho ho 🎄</p>
+      <p class="who">Secret Santa</p>
+      <div class="gift" aria-hidden="true">🎁</div>
+      <p class="muted">Deze link is alleen voor jou. Zorg dat niemand meekijkt.</p>
+      <button class="btn btn-red btn-xl pulse" id="ml-reveal">Ho ho ho, but for whom? 🎅</button>
+    </div>
+    <div class="result" id="ml-result" hidden>
+      <p class="kicker" id="ml-giver"></p>
+      <p class="for">jij bent Secret Santa voor</p>
+      <p class="receiver" id="ml-receiver"></p>
+      <p class="hush">🤫 Niet verklappen!</p>
+      <p class="warn" id="ml-warn" hidden></p>
+      <button class="btn btn-green btn-xl" id="ml-hide">Verberg 🙈</button>
     </div>
   </section>
 

@@ -202,3 +202,7 @@ input::placeholder { color: rgba(255, 255, 255, .45); }
   .snow, .sleigh, .confetti { display: none; }
   *, *::before, *::after { animation-duration: .01ms !important; animation-iteration-count: 1 !important; }
 }
+
+/* personal links */
+.links li { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.warn { background: rgba(255, 210, 63, .15); border: 1px solid #ffd23f; border-radius: 12px; padding: 10px 14px; margin: 12px 0; }
