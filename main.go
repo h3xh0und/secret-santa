@@ -3,9 +3,12 @@
 package main
 
 import (
+	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"embed"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -13,6 +16,7 @@ import (
 	"io/fs"
 	"log"
 	"math/big"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -274,7 +278,10 @@ func (r *editReq) validate() error {
 	return nil
 }
 
-type server struct{ st *store }
+type server struct {
+	st      *store
+	proxies []*net.IPNet // trusted reverse proxies (SANTA_TRUSTED_PROXY)
+}
 
 func writeJSON(w http.ResponseWriter, code int, v any) {
 	w.Header().Set("Content-Type", "application/json")
@@ -305,6 +312,71 @@ func sameOrigin(r *http.Request) bool {
 	return strings.TrimPrefix(strings.TrimPrefix(o, "https://"), "http://") == r.Host
 }
 
+// groupRef: a short, one-way reference to a group for the logs. The id itself is the key to the group, so it never
+// goes into a log line.
+func groupRef(id string) string {
+	h := sha256.Sum256([]byte(id))
+	return hex.EncodeToString(h[:6])
+}
+
+// clientIP: the client address behind the trusted reverse proxies (SANTA_TRUSTED_PROXY: comma-separated addresses
+// or CIDRs). X-Forwarded-For is walked from the right; the first untrusted entry is the client.
+func (s *server) clientIP(r *http.Request) string {
+	host, _, _ := net.SplitHostPort(r.RemoteAddr)
+	if !s.trusted(host) {
+		return host
+	}
+	parts := strings.Split(r.Header.Get("X-Forwarded-For"), ",")
+	for i := len(parts) - 1; i >= 0; i-- {
+		if ip := strings.TrimSpace(parts[i]); ip != "" && !s.trusted(ip) {
+			return ip
+		}
+	}
+	return host
+}
+
+func (s *server) trusted(ip string) bool {
+	addr := net.ParseIP(ip)
+	if addr == nil {
+		return false
+	}
+	for _, n := range s.proxies {
+		if n.Contains(addr) {
+			return true
+		}
+	}
+	return false
+}
+
+func parseProxies(list string) []*net.IPNet {
+	var out []*net.IPNet
+	for _, t := range strings.Split(list, ",") {
+		t = strings.TrimSpace(t)
+		if t == "" {
+			continue
+		}
+		if !strings.Contains(t, "/") {
+			if strings.Contains(t, ":") {
+				t += "/128"
+			} else {
+				t += "/32"
+			}
+		}
+		if _, n, err := net.ParseCIDR(t); err == nil {
+			out = append(out, n)
+		}
+	}
+	return out
+}
+
+// audit: one group action (no names in the log, only the group reference and counts)
+func (s *server) audit(r *http.Request, action, typ, outcome, group string, attrs ...any) {
+	if group != "" {
+		attrs = append(attrs, "group", groupRef(group))
+	}
+	auditEvent(r, s.clientIP(r), action, "configuration", typ, outcome, "", attrs...)
+}
+
 func (s *server) create(w http.ResponseWriter, r *http.Request) {
 	var req editReq
 	if !decode(w, r, &req) {
@@ -325,6 +397,7 @@ func (s *server) create(w http.ResponseWriter, r *http.Request) {
 	}
 	s.st.created = recent
 	if len(recent) >= createPerHour || len(s.st.groups) >= maxGroups {
+		s.audit(r, "group-create", "denied", "failure", "", "reason", "rate limit")
 		fail(w, http.StatusTooManyRequests, "Even te druk bij de elfjes, probeer later opnieuw")
 		return
 	}
@@ -336,6 +409,7 @@ func (s *server) create(w http.ResponseWriter, r *http.Request) {
 		fail(w, http.StatusInternalServerError, "Opslaan mislukt")
 		return
 	}
+	s.audit(r, "group-create", "creation", "success", g.ID, "people", len(g.People))
 	writeJSON(w, http.StatusCreated, g.view())
 }
 
@@ -344,6 +418,7 @@ func (s *server) group(w http.ResponseWriter, r *http.Request) {
 	defer s.st.mu.Unlock()
 	g := s.st.groups[r.PathValue("id")]
 	if g == nil {
+		s.audit(r, "group-open", "access", "failure", "", "reason", "unknown group")
 		fail(w, http.StatusNotFound, "Deze groep bestaat niet (meer)")
 		return
 	}
@@ -363,6 +438,7 @@ func (s *server) group(w http.ResponseWriter, r *http.Request) {
 		}
 		g.Name, g.People, g.Exclusions = req.Name, req.People, req.Exclusions
 		g.clearDraw() // a changed list needs a new draw
+		s.audit(r, "group-update", "change", "success", g.ID, "people", len(g.People))
 	case r.Method == http.MethodPost && action == "draw":
 		d, err := draw(g.People, g.Exclusions)
 		if err != nil {
@@ -373,6 +449,7 @@ func (s *server) group(w http.ResponseWriter, r *http.Request) {
 		g.Draw, g.Order, g.Revealed, g.DrawnAt = d, append([]string(nil), g.People...), map[string]bool{}, &now
 		g.Links, g.Opened = nil, nil
 		g.ensureLinks()
+		s.audit(r, "group-draw", "change", "success", g.ID, "people", len(g.People))
 	case r.Method == http.MethodPost && action == "reveal":
 		var req struct {
 			Giver string `json:"giver"`
@@ -386,6 +463,7 @@ func (s *server) group(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		g.Revealed[req.Giver] = true
+		s.audit(r, "reveal", "access", "success", g.ID)
 		g.Updated = time.Now()
 		if err := s.st.save(); err != nil {
 			log.Print(err)
@@ -405,6 +483,7 @@ func (s *server) group(w http.ResponseWriter, r *http.Request) {
 				log.Print(err)
 			}
 		}
+		s.audit(r, "group-links", "access", "success", g.ID)
 		type link struct {
 			Name   string     `json:"name"`
 			Token  string     `json:"token"`
@@ -426,8 +505,10 @@ func (s *server) group(w http.ResponseWriter, r *http.Request) {
 		return
 	case r.Method == http.MethodPost && action == "reset":
 		g.clearDraw()
+		s.audit(r, "group-reset", "change", "success", g.ID)
 	case r.Method == http.MethodDelete && action == "":
 		delete(s.st.groups, g.ID)
+		s.audit(r, "group-delete", "deletion", "success", g.ID)
 		if err := s.st.save(); err != nil {
 			log.Print(err)
 		}
@@ -462,6 +543,7 @@ func (s *server) linkReveal(w http.ResponseWriter, r *http.Request) {
 			break
 		}
 		resp := map[string]any{"group": g.Name, "giver": giver, "receiver": recv}
+		s.audit(r, "link-reveal", "access", "success", g.ID)
 		if t, seen := g.Opened[giver]; seen {
 			resp["opened_before"] = t
 		} else {
@@ -475,10 +557,11 @@ func (s *server) linkReveal(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, resp)
 		return
 	}
+	s.audit(r, "link-reveal", "access", "failure", "", "reason", "unknown link")
 	fail(w, http.StatusNotFound, "Deze link werkt niet (meer). Vraag de organisator om een nieuwe.")
 }
 
-func secure(next http.Handler, hsts bool) http.Handler {
+func secure(next http.Handler, hsts bool, clientIP func(*http.Request) string) http.Handler {
 	csp := "default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; font-src 'self'; " +
 		"connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'; object-src 'none'"
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -494,6 +577,7 @@ func secure(next http.Handler, hsts bool) http.Handler {
 			h.Set("Strict-Transport-Security", "max-age=63072000")
 		}
 		if r.Method != http.MethodGet && r.Method != http.MethodHead && !sameOrigin(r) {
+			auditEvent(r, clientIP(r), "request-refused-origin", "web", "denied", "failure", "", "origin", r.Header.Get("Origin"))
 			fail(w, http.StatusForbidden, "Andere site")
 			return
 		}
@@ -515,11 +599,14 @@ func main() {
 		}
 		os.Exit(0)
 	}
+	setupLogging("santa")
+	stopTracing := setupTracing(context.Background(), "santa")
+	defer stopTracing()
 	st, err := loadStore(filepath.Join(*data, "groups.json"))
 	if err != nil {
 		log.Fatal(err)
 	}
-	s := &server{st: st}
+	s := &server{st: st, proxies: parseProxies(os.Getenv("SANTA_TRUSTED_PROXY"))}
 	web, _ := fs.Sub(webFS, "web")
 	files := http.FileServer(http.FS(web))
 	mux := http.NewServeMux()
@@ -562,7 +649,7 @@ func main() {
 		}
 		files.ServeHTTP(w, r)
 	}))
-	srv := &http.Server{Addr: *addr, Handler: secure(mux, *hsts), ReadHeaderTimeout: 10 * time.Second,
+	srv := &http.Server{Addr: *addr, Handler: traced(secure(mux, *hsts, s.clientIP)), ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout: 30 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 120 * time.Second}
 	log.Printf("santa listening on %s, %d groups", *addr, len(st.groups))
 	log.Fatal(srv.ListenAndServe())

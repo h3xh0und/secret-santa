@@ -73,6 +73,15 @@ The image builds from source, runs `go vet` and the tests, and ends up as a stat
 | `-addr` | | `:8080` | listen address |
 | `-data` | | `/data` | data directory with `groups.json` |
 | `-hsts` | `SANTA_HSTS=1` | off | send `Strict-Transport-Security` |
+| | `SANTA_TRUSTED_PROXY` | none | reverse proxies (addresses or CIDRs, comma separated) whose `X-Forwarded-For` is believed for the client address in the logs |
+| | `OTEL_EXPORTER_OTLP_ENDPOINT` | none | send OpenTelemetry traces over OTLP/HTTP (with the usual `OTEL_*` variables) |
+
+### Logs
+
+One JSON object per line on stdout, with [ECS](https://www.elastic.co/guide/en/ecs/current/) field names
+(`@timestamp`, `log.level`, `message`, `trace.id`). Every group action is an audit line (`labels.audit: "true"`,
+`event.action` such as `group-create`, `group-draw`, `link-reveal`, `event.outcome`, `source.ip`). Names never go
+into the log; a group appears only as a short one-way hash of its id, because the id itself is the key to it.
 
 ### Your own background
 
